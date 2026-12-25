@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-json:
+    name: Validate JSON
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate every JSON file
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          def reject_constant(value):
+              raise ValueError(f"non-standard JSON constant {value}")
+
+          def no_duplicate_keys(pairs):
+              obj = {}
+              for key, value in pairs:
+                  if key in obj:
+                      raise ValueError(f"duplicate key {key!r}")
+                  obj[key] = value
+              return obj
+
+          # Manifest: only require the keys the format needs, so adding
+          # optional fields later does not break CI.
+          required = {
+              "gemini-extension.json": ["name"],
+          }
+          list_keys = {"gemini-extension.json": ["mcpServers"]}
+
+          files = []
+          for root, dirs, names in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in {".git", "node_modules"})
+              for name in sorted(names):
+                  if name.endswith(".json"):
+                      files.append(os.path.relpath(os.path.join(root, name), "."))
+
+          if not files:
+              print("::error::No JSON files found")
+              sys.exit(1)
+
+          failed = False
+          parsed = {}
+          for path in files:
+              try:
+                  with open(path, encoding="utf-8") as fh:
+                      parsed[path] = json.load(
+                          fh,
+                          object_pairs_hook=no_duplicate_keys,
+                          parse_constant=reject_constant,
+                      )
+              except (ValueError, UnicodeDecodeError) as exc:
+                  print(f"::error file={path}::{path}: invalid JSON: {exc}")
+                  failed = True
+                  continue
+              print(f"ok  {path}")
+
+          for path, keys in required.items():
+              if path not in parsed:
+                  print(f"::error file={path}::{path}: manifest missing or invalid")
+                  failed = True
+                  continue
+              data = parsed[path]
+              if not isinstance(data, dict):
+                  print(f"::error file={path}::{path}: manifest must be a JSON object")
+                  failed = True
+                  continue
+              for key in keys:
+                  if key not in data:
+                      print(f"::error file={path}::{path}: missing required key {key!r}")
+                      failed = True
+              for key in list_keys.get(path, []):
+                  if key in data and not isinstance(data[key], (dict, list)):
+                      print(f"::error file={path}::{path}: {key!r} must be an object or array")
+                      failed = True
+
+          if failed:
+              sys.exit(1)
+          print(f"Validated {len(files)} JSON file(s).")
+          PY
